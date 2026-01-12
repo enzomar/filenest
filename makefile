@@ -1,4 +1,4 @@
-.PHONY: help install run docker docker-build docker-stop clean reset
+.PHONY: help install setup run docker docker-build docker-stop clean reset
 
 # Default target
 help:  ## Show this help message
@@ -13,7 +13,20 @@ PYTHON := python3
 VENV_DIR := .venv
 ACTIVATE := source $(VENV_DIR)/bin/activate
 
-install:  ## Create venv and install dependencies
+setup:  ## Copy .env.sample to .env and create required directories
+	@echo "Setting up Filenest..."
+	@if [ ! -f .env ]; then \
+		cp .env.sample .env; \
+		echo "✓ Created .env from .env.sample"; \
+	else \
+		echo "⚠ .env already exists, skipping (delete it first to regenerate)"; \
+	fi
+	@mkdir -p storage data
+	@echo "✓ Created storage/ and data/ directories"
+	@echo ""
+	@echo "Setup complete! Run 'make docker-build' to start."
+
+install: setup  ## Create venv and install dependencies
 	@if [ ! -d "$(VENV_DIR)" ]; then \
 		$(PYTHON) -m venv $(VENV_DIR); \
 		echo "Virtualenv created."; \

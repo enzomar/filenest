@@ -3,7 +3,8 @@ __pycache__/
 *.py[cod]
 *.pyo
 *.pyd
-*.env
+.env
+!.env.sample
 env/
 venv/
 ENV/
@@ -59,9 +60,6 @@ build/
 dist/
 *.egg-info/
 .eggs/
-
-# Local config files
-*.local
 
 # Jupyter Notebook checkpoints
 .ipynb_checkpoints/

@@ -1,34 +1,30 @@
 import os
 import pytest
 import asyncio
-from datetime import datetime, timedelta
-from tinydb import TinyDB
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
-# Import your module here; adjust according to your project structure
-from backend.storage_helpers import (
+# Import from the storage module
+from storage import (
     get_bucket_path, get_object_path,
     save_file_bytes, save_uploadfile,
     insert_file_metadata, get_file_metadata_by_id,
-    get_file_metadata_by_bucket_key,
     remove_file_metadata, update_metadata,
-    FileTable
+    get_bucket_db, initialize_bucket_database,
+    is_expired, create_bucket, delete_bucket, list_buckets,
+    cleanup_bucket, ensure_directories, validate_bucket_name,
+    check_database_health
 )
-from backend.settings import settings
+from settings import settings
 
 @pytest.fixture(autouse=True)
 def isolate_db_and_storage(tmp_path, monkeypatch):
     # Redirect STORAGE_ROOT and DB_PATH to tmp directory for testing
-    monkeypatch.setattr(settings, "STORAGE_DIR", tmp_path / "storage")
-    monkeypatch.setattr(settings, "DB_PATH", str(tmp_path / "db.json"))
+    monkeypatch.setattr(settings, "STORAGE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setattr(settings, "DB_PATH", str(tmp_path / "data" / "test.sqlite"))
 
-    # Re-create dirs and TinyDB instance for tests isolation
-    os.makedirs(settings.STORAGE_DIR, exist_ok=True)
-
-    # Reinitialize TinyDB with tmp DB_PATH
-    global FileTable
-    db = TinyDB(settings.DB_PATH)
-    FileTable = db.table("files")
+    # Re-create dirs for tests isolation
+    ensure_directories()
 
     yield
     # cleanup after test if needed
@@ -88,27 +84,131 @@ def test_insert_get_remove_update_metadata():
     ttl_seconds = 3600
     metadata = {"foo": "bar"}
 
+    # Create bucket first (initializes per-bucket DB)
+    create_bucket(bucket, exist_ok=True)
+    
     insert_file_metadata(file_id, filename, bucket, ttl_seconds, metadata)
-    meta = get_file_metadata_by_id(file_id)
+    meta = get_file_metadata_by_id(file_id, bucket)
     assert meta is not None
     assert meta["id"] == file_id
     assert meta["bucket"] == bucket
     assert meta["filename"] == filename
     assert meta["metadata"] == metadata
 
-    # Test get by bucket/key
-    meta2 = get_file_metadata_by_bucket_key(bucket, filename)
-    assert meta2 == meta
-
     # Update metadata
     new_metadata = {"foo": "baz"}
-    update_count = update_metadata(file_id, new_metadata)
-    assert update_count == 1
+    updated = update_metadata(file_id, bucket, new_metadata)
+    assert updated is True
 
-    updated_meta = get_file_metadata_by_id(file_id)
+    updated_meta = get_file_metadata_by_id(file_id, bucket)
     assert updated_meta["metadata"] == new_metadata
 
     # Remove metadata
-    remove_file_metadata(file_id)
-    deleted_meta = get_file_metadata_by_id(file_id)
+    remove_file_metadata(file_id, bucket)
+    deleted_meta = get_file_metadata_by_id(file_id, bucket)
     assert deleted_meta is None
+
+
+def test_ttl_expiration():
+    """Test that TTL expiration works correctly."""
+    bucket = "ttl_test_bucket"
+    create_bucket(bucket, exist_ok=True)
+    
+    # Create a record with TTL that has already expired
+    file_id = "expired_file"
+    insert_file_metadata(file_id, "test.txt", bucket, 1, {"test": True})
+    
+    # Wait for expiration
+    import time
+    time.sleep(1.5)
+    
+    # Record should be expired and return None
+    meta = get_file_metadata_by_id(file_id, bucket)
+    assert meta is None, "Expired record should return None"
+
+
+def test_ttl_zero_never_expires():
+    """Test that TTL of 0 means no expiration."""
+    bucket = "no_expire_bucket"
+    create_bucket(bucket, exist_ok=True)
+    
+    file_id = "no_expire_file"
+    insert_file_metadata(file_id, "test.txt", bucket, 0, {"test": True})
+    
+    # Record should still be accessible
+    meta = get_file_metadata_by_id(file_id, bucket)
+    assert meta is not None
+    assert meta["id"] == file_id
+
+
+def test_list_buckets():
+    """Test bucket listing works with per-bucket DBs."""
+    bucket1 = "list_test_1"
+    bucket2 = "list_test_2"
+    
+    create_bucket(bucket1, exist_ok=True)
+    create_bucket(bucket2, exist_ok=True)
+    
+    # Insert a file to ensure DB is created
+    insert_file_metadata("f1", "a.txt", bucket1, 0, {})
+    insert_file_metadata("f2", "b.txt", bucket2, 0, {})
+    
+    buckets = list_buckets()
+    assert bucket1 in buckets
+    assert bucket2 in buckets
+
+
+@pytest.mark.asyncio
+async def test_cleanup_bucket():
+    """Test cleanup removes expired files."""
+    bucket = "cleanup_test"
+    create_bucket(bucket, exist_ok=True)
+    
+    # Create an already-expired record
+    insert_file_metadata("to_delete", "delete_me.txt", bucket, 1, {})
+    
+    # Create a non-expiring record
+    insert_file_metadata("keep_me", "keep.txt", bucket, 0, {})
+    
+    import time
+    time.sleep(1.5)
+    
+    deleted = await cleanup_bucket(bucket)
+    assert deleted == 1
+    
+    # Verify the non-expiring record still exists
+    meta = get_file_metadata_by_id("keep_me", bucket)
+    assert meta is not None
+
+
+def test_validate_bucket_name():
+    """Test bucket name validation."""
+    # Valid names
+    assert validate_bucket_name("mybucket") == "mybucket"
+    assert validate_bucket_name("my-bucket") == "my-bucket"
+    assert validate_bucket_name("my_bucket") == "my_bucket"
+    assert validate_bucket_name("my.bucket") == "my.bucket"
+    assert validate_bucket_name("bucket123") == "bucket123"
+    
+    # Invalid names - should raise ValueError
+    with pytest.raises(ValueError):
+        validate_bucket_name("")  # Empty
+    
+    with pytest.raises(ValueError):
+        validate_bucket_name("ab")  # Too short
+    
+    with pytest.raises(ValueError):
+        validate_bucket_name("../etc")  # Path traversal
+    
+    with pytest.raises(ValueError):
+        validate_bucket_name("bucket/name")  # Contains slash
+    
+    with pytest.raises(ValueError):
+        validate_bucket_name("-bucket")  # Starts with hyphen
+
+
+def test_database_health_check():
+    """Test database health check."""
+    health = check_database_health()
+    assert health["status"] == "healthy"
+    assert "storage_dir" in health
